@@ -2,9 +2,11 @@
 """foldmicd — 폰 앱이 이 맥의 마이크를 폴드8 로 전환/복귀하게 해 주는 작은 에이전트.
 
 127.0.0.1:7798 에만 바인딩하고 `tailscale serve --https=8798` 로만 내보낸다.
-  GET  /status  → {"host","input","bridge","fold"}
+  GET  /status  → {"host","input","bridge","fold","want"}
   POST /on      → foldmic on  (폴드8 마이크로 전환)
   POST /off     → foldmic off (원래 마이크로 복귀)
+
+마지막 요청이 on 인데 브리지가 죽어 있으면 다시 켠다(아래 watchdog). 마지막 요청은 상태 폴더의 want 파일에 남긴다.
 
 위협 모델: 기본은 «내 Tailscale 망 안의 기기는 믿는다» 이다. tailnet 을 다른 사람과 같이 쓰거나
 노드를 공유한다면 FOLDMICD_TOKEN 을 설정하라 — 그러면 모든 요청에 `Authorization: Bearer <토큰>` 이 필요하다.
@@ -12,29 +14,97 @@
   FOLDMICD_PORT   바인딩 포트(기본 7798)
   FOLDMICD_TOKEN  비우면 인증 없음
   FOLDMIC_BIN     foldmic CLI 경로(기본: 이 파일 기준 ../bin/foldmic)
+  FOLDMICD_WATCH_SEC  watchdog 기본 간격 초(기본 60, 실패가 이어지면 10배까지 늘린다)
 """
-import hmac, json, os, subprocess, threading, time
+import hmac, json, os, socket, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FOLDMIC = os.environ.get("FOLDMIC_BIN") or os.path.normpath(os.path.join(HERE, "..", "bin", "foldmic"))
 PORT = int(os.environ.get("FOLDMICD_PORT", "7798"))
 TOKEN = os.environ.get("FOLDMICD_TOKEN", "")
-AUDIT = os.path.expanduser("~/.local/state/foldmic/audit.log")
+WATCH_SEC = int(os.environ.get("FOLDMICD_WATCH_SEC", "60"))
+ST = os.path.expanduser("~/.local/state/foldmic")
+AUDIT = os.path.join(ST, "audit.log")
+WANT = os.path.join(ST, "want")       # 사용자가 마지막으로 요청한 상태(on/off)
+PIDF = os.path.join(ST, "bridge.pid")
 LOCK = threading.Lock()  # on/off 가 겹치면 기본 입력 복귀 대상이 꼬인다
 
 
 def run(*args, timeout=40):
-    p = subprocess.run([FOLDMIC, *args], capture_output=True, text=True, timeout=timeout)
+    # FOLDMIC_VIA_AGENT=1: 브리지가 이 에이전트 맥락(마이크 권한 있음)에서 떴다는 표시. CLI 가 무음 감시를 켠다
+    env = {**os.environ, "FOLDMIC_VIA_AGENT": "1"}
+    try:
+        p = subprocess.run([FOLDMIC, *args], capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return 124, f"foldmic {' '.join(args)} 가 {timeout}초 안에 끝나지 않았습니다(맥 부하 확인)"
     return p.returncode, (p.stdout + p.stderr).strip()
 
 
-def status():
-    _, out = run("status", "--json", timeout=10)
+def bridge_alive():
+    # 프로세스를 띄우지 않고 판정한다. 맥 부하가 높으면 foldmic status 자체가 10초를 넘기기도 한다
     try:
-        return json.loads(out.splitlines()[-1])
+        with open(PIDF) as f:
+            os.kill(int(f.read().strip()), 0)
+        return True
     except Exception:
-        return {"error": out}
+        return False
+
+
+def get_want():
+    try:
+        with open(WANT) as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def set_want(v):
+    os.makedirs(ST, exist_ok=True)
+    with open(WANT, "w") as f:
+        f.write(v)
+
+
+def audit(act, rc, dt, msg):
+    os.makedirs(ST, exist_ok=True)
+    with open(AUDIT, "a") as f:
+        f.write(f"{time.strftime('%F %T')}\t{act}\trc={rc}\t{dt:.1f}s\t{msg.splitlines()[-1] if msg else ''}\n")
+
+
+def status():
+    rc, out = run("status", "--json", timeout=10)
+    try:
+        d = json.loads(out.splitlines()[-1])
+    except Exception:
+        # 응답 없이 끊으면 폰 앱이 «맥에 닿지 않음»으로 보인다. 아는 것만이라도 돌려준다
+        b = "on" if bridge_alive() else "off"
+        d = {"host": socket.gethostname().split(".")[0], "bridge": b, "fold": None, "error": out or f"rc={rc}"}
+    d["want"] = get_want() or None
+    return d
+
+
+def watchdog_once():
+    """want=on 인데 브리지가 죽어 있으면 한 번 다시 켠다. 켜려고 시도했으면 rc, 아니면 None."""
+    if get_want() != "on" or bridge_alive():
+        return None
+    with LOCK:
+        if get_want() != "on" or bridge_alive():
+            return None
+        t0 = time.time()
+        rc, msg = run("on", timeout=120)
+    audit("auto-on", rc, time.time() - t0, msg)
+    return rc
+
+
+def watchdog():
+    """브리지가 재연결을 포기하고 끝나면 기본 입력이 원래 마이크로 돌아간다. 사용자가 켜 둔 상태였다면
+    아무도 다시 켜지 않아 녹음이 엉뚱한 마이크로 이어진다. 그래서 want=on 이면 다시 켠다.
+    실패가 이어지면 간격을 WATCH_SEC 에서 10배까지 늘린다."""
+    wait = WATCH_SEC
+    while True:
+        time.sleep(wait)
+        rc = watchdog_once()
+        wait = WATCH_SEC if rc in (None, 0) else min(wait * 2, WATCH_SEC * 10)
 
 
 class H(BaseHTTPRequestHandler):
@@ -66,12 +136,11 @@ class H(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "not found"})
         act = self.path[1:]
         with LOCK:
+            set_want(act)
             t0 = time.time()
             rc, msg = run(act)
             st = status()
-        os.makedirs(os.path.dirname(AUDIT), exist_ok=True)
-        with open(AUDIT, "a") as f:
-            f.write(f"{time.strftime('%F %T')}\t{act}\trc={rc}\t{time.time() - t0:.1f}s\t{msg.splitlines()[-1] if msg else ''}\n")
+        audit(act, rc, time.time() - t0, msg)
         self.reply(200 if rc == 0 else 500, {"ok": rc == 0, "message": msg, **st})
 
     def log_message(self, *a):
@@ -79,4 +148,8 @@ class H(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    # want 기록이 없는 이전 버전에서 켜 둔 브리지가 살아 있으면 그 상태를 이어받는다
+    if not get_want() and bridge_alive():
+        set_want("on")
+    threading.Thread(target=watchdog, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
