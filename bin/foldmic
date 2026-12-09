@@ -8,7 +8,11 @@ set -u
 export PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/Library/Android/sdk/platform-tools:$PATH
 # 설정: 환경변수 > ~/.config/foldmic/config (셸 형식, config.example 참고)
 CONF=${FOLDMIC_CONFIG:-$HOME/.config/foldmic/config}
+# 설정 파일의 빈 줄(FOLDMICD_TOKEN="" 등)이 환경변수를 덮지 않게, 값이 있는 환경변수를 source 뒤에 되돌린다
+_envkeep=$(for _v in FOLDMIC_PHONE FOLDMIC_VDEV FOLDMIC_FALLBACK FOLDMICD_TOKEN FOLDMICD_PORT; do
+  [ -n "${!_v:-}" ] && printf '%s=%q\n' "$_v" "${!_v}"; done)
 [ -f "$CONF" ] && . "$CONF"
+eval "$_envkeep"; unset _envkeep _v
 PHONE=${FOLDMIC_PHONE:-}          # 폰의 adb 주소, 예: <폰 Tailscale IP>:5555
 VDEV=${FOLDMIC_VDEV:-"BlackHole 2ch"}
 FALLBACK=${FOLDMIC_FALLBACK:-}    # 비우면 BlackHole 이 아닌 첫 입력 장치

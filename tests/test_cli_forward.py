@@ -69,6 +69,22 @@ class CliForwardTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertEqual(FakeAgent.seen, [("/on", "Bearer t0ken-for-test"), ("/off", "Bearer t0ken-for-test")])
 
+    def test_env_token_wins_over_empty_config_line(self):
+        # config.example 을 그대로 복사하면 FOLDMICD_TOKEN="" 줄이 있다. 환경변수 토큰이 지워지면 안 된다
+        with open(self.conf, "w") as f:
+            f.write('FOLDMICD_TOKEN=""\n')
+        FakeAgent.token = "t0ken-for-test"
+        r = self.run_cli("on", env=self.env(self.agent(), "t0ken-for-test"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(FakeAgent.seen, [("/on", "Bearer t0ken-for-test")])
+
+    def test_config_token_used_when_env_empty(self):
+        with open(self.conf, "w") as f:
+            f.write('FOLDMICD_TOKEN="from-config"\n')
+        FakeAgent.token = "from-config"
+        r = self.run_cli("on", env=self.env(self.agent()))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_wrong_token_explains_401(self):
         FakeAgent.token = "right"
         r = self.run_cli("on", env=self.env(self.agent(), "wrong"))
