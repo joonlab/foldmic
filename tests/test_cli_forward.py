@@ -100,6 +100,28 @@ class CliForwardTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("폰 주소가 없습니다", r.stdout)
 
+    def test_broken_agent_does_not_fall_back_to_direct_run(self):
+        # 연결은 됐는데 응답이 비면(시간 초과·중간 끊김과 같은 부류) 직접 실행하지 않는다 — 브리지를 겹쳐 띄우지 않게
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        port = s.getsockname()[1]
+
+        def accept_and_close():
+            c, _ = s.accept()
+            c.recv(4096)
+            c.close()
+        t = threading.Thread(target=accept_and_close, daemon=True)
+        t.start()
+        try:
+            r = self.run_cli("on", env=self.env(port))
+        finally:
+            t.join(5)
+            s.close()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("제대로 응답하지 않았습니다", r.stdout)
+        self.assertNotIn("폰 주소가 없습니다", r.stdout)
+
     def test_agent_context_skips_forwarding(self):
         port = self.agent()
         e = self.env(port)
