@@ -45,9 +45,13 @@
 
 - **`foldmic on`** — 폰 마이크를 scrcpy(Opus 64kbps)로 받아 ffmpeg 로 BlackHole 2ch 에 흘리고, 맥의 기본 입력을 BlackHole 로 바꿉니다. 소리가 실제로 흐르는지(ffmpeg `out_time_us`) 확인한 뒤에야 성공을 알립니다.
 - **`foldmic off`** — 바꾸기 직전에 쓰던 입력으로 돌아가고 브리지를 끕니다.
-- **자동 복귀** — 폰 연결이 끊겨 브리지가 죽으면 기본 입력을 원래대로 되돌립니다. 조용한 마이크로 남지 않게.
+- **자동 재연결** — 브리지는 프로세스가 살아 있는지가 아니라 ffmpeg 진행 시간이 늘어나는지를 봅니다. 8초 동안 늘지 않으면 scrcpy·ffmpeg 를 다시 띄우고, 5번 연속 실패하면 포기합니다.
+- **무음 감시** — foldmicd 를 거쳐 켠 브리지는 30초마다 BlackHole 입력이 디지털 무음(−91 dB)인지 재고, 무음이면 다시 연결합니다. 진행 시간은 늘어나는데 소리는 비어 있는 경우를 잡기 위해서입니다.
+- **자동 복귀** — 재연결을 포기하거나 `off` 하면 기본 입력을 원래대로 되돌립니다. 소리가 안 들어오는 입력 장치가 기본값으로 남지 않습니다.
+- **다시 켜기(watchdog)** — foldmicd 는 마지막 요청(on/off)을 `~/.local/state/foldmic/want` 에 남깁니다. 마지막 요청이 on 인데 브리지가 죽어 있으면 1분마다 다시 켜고, 실패가 이어지면 간격을 10분까지 늘립니다.
 - **`foldmic status [--json]`** — 기본 입력·브리지 상태.
-- **foldmicd** — 파이썬 표준 라이브러리만 쓰는 HTTP 에이전트. `GET /status` · `POST /on` · `POST /off`, 감사 로그 `~/.local/state/foldmic/audit.log`. 선택적으로 Bearer 토큰 인증.
+- **foldmicd** — 파이썬 표준 라이브러리만 쓰는 HTTP 에이전트. `GET /status` · `POST /on` · `POST /off`, 감사 로그 `~/.local/state/foldmic/audit.log`. 선택적으로 Bearer 토큰 인증. `foldmic status` 가 10초 안에 안 끝나도 브리지 상태와 오류를 담아 응답하므로, 맥이 바쁠 때 앱이 연결 실패로 잘못 표시하지 않습니다.
+- **터미널 명령도 에이전트로** — 터미널이나 ssh 에서 친 `foldmic on/off` 는 foldmicd 가 떠 있으면 그쪽으로 넘어갑니다. 그래야 브리지가 마이크 권한이 있는 pm2 프로세스 아래에서 뜨고 무음 감시가 동작합니다. foldmicd 가 없으면 직접 실행합니다(무음 감시 없이).
 - **안드로이드 앱 「폴드 마이크」** — 맥마다 카드 하나, 화면이 보일 때만 5초마다 상태 확인, 켜는 중 경과 초 표시, 실패 원인을 사람 말로 보여 주고 «다시 시도»·«무선 디버깅»·«Tailscale» 바로가기를 붙입니다. 펼침(600dp 이상)에서는 카드를 나란히, 커버 화면에서는 세로로 쌓습니다. 라이트·다크·자동 테마.
 - **두 맥 동시 사용** — 노트북과 다른 맥을 동시에 켜도 둘 다 들립니다(실측).
 
@@ -79,6 +83,7 @@ flowchart LR
 | `agent/foldmicd.py` | HTTP 에이전트. `agent/ecosystem.config.js` 로 pm2 에 올린다 |
 | `android/` | 앱 `kr.joonlab.foldmic` (Compose, 네트워크는 표준 `HttpURLConnection`). `./dev.sh run` = 빌드·설치·실행 |
 | `config.example` | CLI 설정 예시 → `~/.config/foldmic/config` |
+| `tests/` | foldmicd·CLI 넘김 테스트. 가짜 foldmic 과 임시 HOME 으로 돌아서 실제 마이크·폰을 건드리지 않습니다 |
 | `android/local.properties.example` | 앱 빌드 설정 예시(맥 주소·토큰) |
 
 ## 준비물
@@ -121,8 +126,10 @@ tailscale serve --bg --https=8798 http://127.0.0.1:7798   # 앱 번들 CLI: /App
 | `FOLDMIC_FALLBACK` | 끌 때 돌아갈 입력. 비우면 BlackHole 이 아닌 첫 입력 장치 |
 | `FOLDMIC_VDEV` | 가상 입력 장치 이름(기본 `BlackHole 2ch`) |
 | `FOLDMIC_CONFIG` | 설정 파일 경로(기본 `~/.config/foldmic/config`, 환경변수로만) |
+| `FOLDMICD_TOKEN` | foldmicd 에 토큰을 걸었다면 같은 값. 터미널의 on/off 를 foldmicd 로 넘길 때 씁니다 |
+| `FOLDMICD_PORT` | foldmicd 포트(기본 7798). 넘길 곳을 찾을 때 씁니다 |
 
-**에이전트** (환경변수): `FOLDMICD_PORT`(기본 7798) · `FOLDMICD_TOKEN`(비우면 인증 없음) · `FOLDMIC_BIN`(기본 `../bin/foldmic`)
+**에이전트** (환경변수): `FOLDMICD_PORT`(기본 7798) · `FOLDMICD_TOKEN`(비우면 인증 없음) · `FOLDMIC_BIN`(기본 `../bin/foldmic`) · `FOLDMICD_WATCH_SEC`(다시 켜기 확인 간격, 기본 60초)
 
 **앱** — `android/local.properties.example` 을 `android/local.properties` 로 복사해 채운 뒤 빌드합니다. `-Pfoldmic.macs=...` 나 환경변수 `FOLDMIC_MACS` 로도 줄 수 있습니다.
 
@@ -132,17 +139,38 @@ foldmic.token=
 foldmic.phoneName=폴드8
 ```
 
-주소는 각 맥의 Tailscale MagicDNS 이름(`tailscale status` 에 보이는 이름)입니다. 목록을 비워 두고 빌드하면 앱이 «설정된 맥이 없어요» 안내를 띄웁니다.
+세 번째 칸은 카드 아이콘입니다. `laptop`(노트북) · `home`(집) · `work`(건물) 중 하나이고, 비우면 `laptop` 입니다. 주소는 각 맥의 Tailscale MagicDNS 이름(`tailscale status` 에 보이는 이름)입니다. 목록을 비워 두고 빌드하면 앱이 «설정된 맥이 없어요» 안내를 띄웁니다.
 
 ```bash
 cd android && ./dev.sh run      # ANDROID_SERIAL 또는 FOLDMIC_PHONE 으로 기기 지정
 ```
 
-## 보안 — 먼저 읽어 주세요
+## 보안 모델
 
-- **믿는 범위는 내 Tailscale 망입니다.** foldmicd 는 `127.0.0.1` 에만 바인딩하고 `tailscale serve` 로만 내보냅니다. 기본값은 인증이 없어서, 같은 tailnet 의 기기는 누구든 이 맥의 마이크 입력을 바꿀 수 있습니다. tailnet 을 다른 사람과 쓰거나 노드를 공유한다면 `FOLDMICD_TOKEN` 을 걸고 같은 값을 앱 빌드 설정 `foldmic.token` 에 넣으세요. Tailscale ACL 로 8798 포트를 내 폰에만 열어 두는 것도 방법입니다.
-- **adb 무선 디버깅(5555)을 켜 두는 것이 전제입니다.** adb 에 닿는 기기는 폰에 대해 많은 것을 할 수 있습니다. 공용 와이파이에서 포트가 열려 있지 않은지 확인하고, 가능하면 Tailscale 경로로만 연결하세요. 쓰지 않을 때는 무선 디버깅을 꺼 두는 편이 안전합니다.
-- **켜 두는 동안 폰 마이크는 계속 열려 있습니다.** 앱 첫 화면에 «폰 마이크가 열려 있어요. 다 쓰면 꺼 주세요» 가 뜨는 이유입니다. 이 저장소는 소리를 녹음하거나 어딘가로 보내지 않지만, 맥에서 음성 인식 앱을 켜 두었다면 그 앱은 폰 주변 소리를 그대로 듣습니다.
+foldmic 이 하는 일은 «이 맥의 시스템 기본 입력을 폰 마이크로 바꾸고 되돌리기» 하나입니다. 이 권한을 누가 어떤 경로로 쓰는지를 정리합니다.
+
+### 네트워크 경로: tailscale serve HTTPS
+
+- foldmicd 는 `127.0.0.1:7798` 에만 바인딩합니다. 같은 와이파이의 다른 기기나 인터넷에서는 이 포트로 직접 연결할 수 없습니다.
+- 바깥으로는 `tailscale serve --https=8798` 로만 내보냅니다. 폰 앱은 `https://<맥의 MagicDNS 이름>:8798` 로 접속하고, TLS 인증서는 Tailscale 이 그 이름으로 발급합니다. 앱의 요청은 HTTPS 와 Tailscale(WireGuard) 두 겹으로 암호화됩니다.
+- 그래서 이 주소에 닿을 수 있는 것은 같은 tailnet 에 들어온 기기뿐입니다. `tailscale funnel` 로 인터넷에 여는 설정은 쓰지 않습니다.
+- 소리 자체는 이 HTTP 경로로 오가지 않습니다. 폰 마이크 소리는 adb(무선 디버깅 5555)로 scrcpy 가 받아 오고, 이 연결도 Tailscale 주소로 맺는 것을 전제로 합니다.
+
+### 인증: 기본은 tailnet, 필요하면 Bearer 토큰
+
+- 기본값은 인증이 없습니다. 같은 tailnet 의 기기는 누구든 이 맥의 입력 장치를 바꿀 수 있습니다. tailnet 을 혼자 쓴다면 이것으로 충분하다고 보고 이렇게 정했습니다.
+- tailnet 을 다른 사람과 같이 쓰거나 노드를 공유한다면 `FOLDMICD_TOKEN` 을 거세요. 그러면 `/status` 를 포함한 모든 요청에 `Authorization: Bearer <토큰>` 이 필요하고, 없거나 틀리면 401 을 돌려주며 foldmic 명령을 실행하지 않습니다. 토큰 비교는 상수 시간 비교(`hmac.compare_digest`)로 합니다.
+- 같은 값을 앱 빌드 설정 `foldmic.token` 과, 터미널에서 on/off 를 쓸 맥이라면 `~/.config/foldmic/config` 의 `FOLDMICD_TOKEN` 에 넣습니다. 설정 파일은 `chmod 600` 으로 본인만 읽게 하세요. CLI 는 토큰을 curl 명령줄 인자가 아니라 표준입력 설정으로 넘겨서 `ps` 출력에 남기지 않습니다.
+- 토큰은 앱 APK 안에 들어갑니다. APK 를 다른 사람에게 주면 토큰도 같이 넘어가므로, 그럴 때는 토큰을 바꾸세요.
+- 더 좁히려면 Tailscale ACL 로 8798 포트를 내 폰에서만 열어 두는 방법도 있습니다.
+
+### 마이크 전환 권한
+
+- **누가 켜고 끌 수 있나** — 위의 인증을 통과한 요청과, 이 맥에 로그인한 사용자(터미널의 `foldmic on/off`)입니다. 맥에서 하는 일은 `foldmic on/off/status` 세 가지뿐이고, 요청 경로는 `/status` `/on` `/off` 외에는 404 입니다. 요청 본문은 읽지 않아서 임의 명령이나 장치 이름을 넘길 수 없습니다.
+- **기록** — on/off 와 watchdog 의 다시 켜기는 시각·결과와 함께 `~/.local/state/foldmic/audit.log` 에 남습니다.
+- **macOS 마이크 권한(TCC)** — 브리지 자체는 입력을 읽지 않으므로 마이크 권한 없이도 소리를 BlackHole 로 보낼 수 있습니다. 무음 감시는 BlackHole 입력을 읽어야 해서 마이크 권한이 있는 프로세스 아래에서만 뜻이 있습니다. ssh 로 띄운 프로세스는 권한이 없어 늘 −91 dB 로 읽히므로, 무음 감시는 foldmicd(pm2) 를 거쳐 켠 브리지에서만 켭니다.
+- **폰 쪽 권한** — adb 무선 디버깅을 켜 두는 것이 전제입니다. adb 에 닿는 기기는 폰에 대해 많은 것을 할 수 있습니다. 공용 와이파이에서 5555 포트가 열려 있지 않은지 확인하고, 가능하면 Tailscale 경로로만 연결하세요. 쓰지 않을 때는 무선 디버깅을 꺼 두는 편이 안전합니다.
+- **켜 둔 동안의 마이크** — 켜 두는 동안 폰 마이크는 계속 열려 있습니다. 앱 첫 화면에 «폰 마이크가 열려 있어요. 다 쓰면 꺼 주세요» 가 뜨는 이유입니다. watchdog 은 마지막 요청이 on 일 때만 다시 켜므로, 끄고 싶으면 앱이나 터미널에서 off 하면 됩니다. 이 저장소는 소리를 녹음하거나 어딘가로 보내지 않지만, 맥에서 음성 인식 앱을 켜 두었다면 그 앱은 폰 주변 소리를 그대로 듣습니다.
 
 ## 알려진 한계
 
@@ -152,7 +180,8 @@ cd android && ./dev.sh run      # ANDROID_SERIAL 또는 FOLDMIC_PHONE 으로 기
 - 폰 앱의 맥 목록은 빌드할 때 정해집니다. 맥을 추가하려면 설정을 바꿔 다시 빌드해야 합니다.
 - 소리 품질은 Opus 64kbps 수준입니다. 회의·받아쓰기에는 충분했지만 녹음용 마이크를 대신하지는 않습니다.
 - 맥 쪽은 Homebrew 경로(`/opt/homebrew/bin`)를 가정합니다. 인텔 맥은 확인하지 않았습니다.
-- 폰 스위치를 직접 누르는 시험은 사람이 했고, 자동화된 테스트는 없습니다.
+- 폰 스위치를 직접 누르는 시험은 사람이 했습니다. 자동 테스트는 foldmicd 와 CLI 의 에이전트 넘김만 다룹니다(`python3 -m unittest discover -s tests -v`). 실제 소리 경로(scrcpy·ffmpeg·BlackHole)는 자동 테스트가 없습니다.
+- ssh 로 띄운 프로세스는 마이크 권한(TCC)이 없어 BlackHole 에서도 디지털 무음만 읽습니다. 녹음·인식 앱은 맥에서 권한 있는 앱 안에서 돌리세요(브리지 자체는 입력을 읽지 않으니 무관합니다).
 
 ## 만든 과정
 
