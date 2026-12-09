@@ -2,7 +2,7 @@
 # Android Studio 가 넣는 sdk.dir 줄은 그대로 두면 된다.
 # sdk.dir=<Android SDK 경로>
 
-# 연결할 맥 목록 — 「화면 이름|https://주소:8798|laptop 또는 home」 을 ; 로 잇는다.
+# 연결할 맥 목록 — 「화면 이름|https://주소:8798|laptop·home·work 중 하나」 를 ; 로 잇는다.
 # 주소는 그 맥의 Tailscale MagicDNS 이름(tailscale status 의 DNSName)에 tailscale serve 포트 8798.
 foldmic.macs=노트북|https://<laptop-magicdns-name>:8798|laptop;홈맥|https://<home-mac-magicdns-name>:8798|home
 

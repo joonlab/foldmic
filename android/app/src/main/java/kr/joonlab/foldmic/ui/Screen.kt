@@ -262,7 +262,7 @@ private fun MacCard(mac: Mac, s: MacState, now: Long, model: MicModel) {
             // 꺼짐에도 대표색을 옅게(accentTint 면 + accent 기호) — 다크에서 앱 정체성이 사라지지 않게. 켜짐은 accent 채움.
             Box(Modifier.size(42.dp).background(if (on) P.accent else P.accentTint, RoundedCornerShape(10.dp)),
                 contentAlignment = Alignment.Center) {
-                Ic(if (mac.kind == Mac.Kind.Home) "house" else "laptop", if (on) P.onAccent else P.accent, 21.dp)
+                Ic(mac.icon, if (on) P.onAccent else P.accent, 21.dp)
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
