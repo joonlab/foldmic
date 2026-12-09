@@ -9,3 +9,7 @@ FOLDMIC_FALLBACK=""
 
 # 폰 소리를 흘릴 가상 입력 장치
 FOLDMIC_VDEV="BlackHole 2ch"
+
+# foldmicd 에 FOLDMICD_TOKEN 을 걸었다면 같은 값. 터미널에서 친 foldmic on/off 가 foldmicd 로 넘어갈 때 쓴다.
+# 이 파일에 토큰을 둔다면 chmod 600 으로 본인만 읽게 한다.
+FOLDMICD_TOKEN=""
