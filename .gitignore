@@ -11,3 +11,6 @@ android/build/
 android/local.properties
 /config
 _trash/
+*.bak-*
+*-stats.json
+watch.state

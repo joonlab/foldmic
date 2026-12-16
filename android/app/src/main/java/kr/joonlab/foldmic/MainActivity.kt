@@ -11,19 +11,25 @@ import kr.joonlab.foldmic.ui.ThemeMode
 
 /** 맥 하나 = foldmicd 에이전트 하나 (tailscale serve https :8798). */
 data class Mac(val label: String, val base: String, val kind: Kind = Kind.Laptop) {
-    enum class Kind { Laptop, Home }
+    enum class Kind { Laptop, Home, Work }
+    /** 선 아이콘 이름(ui/Icons.kt) */
+    val icon get() = when (kind) { Kind.Home -> "house"; Kind.Laptop -> "laptop"; Kind.Work -> "building" }
 }
 
 /**
  * 맥 목록은 빌드 설정에서 온다(android/local.properties 의 foldmic.macs — 소스에 주소를 두지 않는다).
- * 형식: 「이름|https://주소:8798|laptop」 을 ; 로 잇는다. 종류(laptop/home)는 생략하면 laptop.
+ * 형식: 「이름|https://주소:8798|laptop」 을 ; 로 잇는다. 종류(laptop/home/work)는 생략하면 laptop.
  */
 val MACS: List<Mac> = parseMacs(BuildConfig.MACS)
 
 fun parseMacs(spec: String): List<Mac> = spec.split(';').mapNotNull { item ->
     val f = item.split('|').map { it.trim() }
     if (f.size < 2 || f[0].isEmpty() || f[1].isEmpty()) return@mapNotNull null
-    val kind = if (f.getOrNull(2).equals("home", ignoreCase = true)) Mac.Kind.Home else Mac.Kind.Laptop
+    val kind = when (f.getOrNull(2)?.lowercase()) {
+        "home" -> Mac.Kind.Home
+        "work" -> Mac.Kind.Work
+        else -> Mac.Kind.Laptop
+    }
     Mac(f[0], f[1].trimEnd('/'), kind)
 }
 

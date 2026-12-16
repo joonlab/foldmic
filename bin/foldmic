@@ -8,12 +8,17 @@ set -u
 export PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/Library/Android/sdk/platform-tools:$PATH
 # 설정: 환경변수 > ~/.config/foldmic/config (셸 형식, config.example 참고)
 CONF=${FOLDMIC_CONFIG:-$HOME/.config/foldmic/config}
+# 설정 파일의 빈 줄(FOLDMICD_TOKEN="" 등)이 환경변수를 덮지 않게, 값이 있는 환경변수를 source 뒤에 되돌린다
+_envkeep=$(for _v in FOLDMIC_PHONE FOLDMIC_VDEV FOLDMIC_FALLBACK FOLDMICD_TOKEN FOLDMICD_PORT; do
+  [ -n "${!_v:-}" ] && printf '%s=%q\n' "$_v" "${!_v}"; done)
 [ -f "$CONF" ] && . "$CONF"
+eval "$_envkeep"; unset _envkeep _v
 PHONE=${FOLDMIC_PHONE:-}          # 폰의 adb 주소, 예: <폰 Tailscale IP>:5555
 VDEV=${FOLDMIC_VDEV:-"BlackHole 2ch"}
 FALLBACK=${FOLDMIC_FALLBACK:-}    # 비우면 BlackHole 이 아닌 첫 입력 장치
 ST=$HOME/.local/state/foldmic; mkdir -p "$ST"
 PIDF=$ST/bridge.pid; PROG=$ST/progress; PREV=$ST/prev-input; LOG=$ST/bridge.log; FIFO=$ST/mic.fifo
+WANT=$ST/want   # 사용자가 마지막으로 요청한 상태. foldmicd 의 watchdog 은 이 값이 on 일 때만 다시 켠다
 
 cur_input() { SwitchAudioSource -c -t input; }
 fallback_input() {
@@ -29,25 +34,100 @@ restore_input() {
   rm -f "$PREV"
 }
 
+# BlackHole 입력이 디지털 무음(-91 dB)인가. 조용한 방도 -60 dB 안팎이라 -91.0 은 «소리가 아예 안 감»뿐이다.
+# 마이크 권한(TCC)이 없는 맥락(ssh)에서도 -91 이 나오므로, 감시는 권한 있는 맥락(foldmicd 경유)에서만 켠다
+is_mute() {
+  ffmpeg -hide_banner -nostats -f avfoundation -i ":$VDEV" -t 2 -af volumedetect -f null - 2>&1 \
+    | grep -q "max_volume: -91.0 dB"
+}
+
 # 브리지 본체: scrcpy(폰 마이크, opus) → FIFO(mka) → ffmpeg → BlackHole. 끝나면 입력 복귀.
 run_bridge() {
-  trap 'kill $FF $SC 2>/dev/null; rm -f "$FIFO" "$PIDF"; restore_input; echo "$(date +%T) bridge stopped" >>"$LOG"' EXIT
+  FF=; SC=
+  trap 'stop_pipe; rm -f "$FIFO" "$PIDF"; restore_input; echo "$(date +%T) bridge stopped" >>"$LOG"' EXIT
   trap 'exit 0' TERM INT
-  local idx
-  idx=$(ffmpeg -hide_banner -f lavfi -i anullsrc -t 0.1 -f audiotoolbox -list_devices true - 2>&1 \
-        | sed -nE "s/.*\] \[([0-9]+)\] +$VDEV,.*/\1/p")
-  [ -z "$idx" ] && { echo "$VDEV 장치 없음" >>"$LOG"; exit 1; }
-  rm -f "$FIFO"; mkfifo "$FIFO"
-  rm -f "$PROG"
-  ffmpeg -hide_banner -loglevel warning -progress "$PROG" -fflags nobuffer -flags low_delay -f matroska -i "$FIFO" \
-         -ac 2 -ar 48000 -f audiotoolbox -audio_device_index "$idx" - >>"$LOG" 2>&1 &
-  FF=$!
-  scrcpy -s "$PHONE" --no-video --no-control --no-window --audio-source=mic --audio-codec=opus \
-         --audio-bit-rate=64K --no-playback --record="$FIFO" --record-format=mka >>"$LOG" 2>&1 &
-  SC=$!
-  # bash 3.2 에는 wait -n 이 없다 → 둘 중 하나가 죽을 때까지 폴링
-  while kill -0 $FF 2>/dev/null && kill -0 $SC 2>/dev/null; do sleep 1; done
+  local idx t last still n mute fails=0 mutes=0 chk=1
+  # 무음 감시는 마이크 권한(TCC)이 있는 맥락에서만 뜻이 있다. ssh 로 띄운 프로세스는 BlackHole 을 늘 -91 dB 로 읽는다.
+  # foldmicd(pm2)를 거쳐 띄웠을 때만 감시한다. 연속 횟수로 «권한 없음»을 추정하지 않는다(진짜 무음을 놓친다)
+  if [ "${FOLDMIC_VIA_AGENT:-}" != 1 ]; then
+    chk=0; echo "$(date +%T) foldmicd 를 거치지 않고 떠서 무음 감시 없이 동작" >>"$LOG"
+  fi
+  # 폰 쪽 연결이 끊기면 scrcpy 가 종료하지 않고 멈춘 채 남을 수 있다.
+  # 그래서 «프로세스 생존»이 아니라 «소리 진척»을 보고, 멈추면 재연결한다. 연속 5회 실패면 포기하고 입력 복귀.
+  while :; do
+    # offline 으로 굳은 adb 연결은 connect 만으로 안 살아난다 → 끊고 다시
+    [ "$(adb -s "$PHONE" get-state 2>/dev/null)" = device ] || adb disconnect "$PHONE" >/dev/null 2>&1
+    adb connect "$PHONE" >/dev/null 2>&1
+    # 장치 번호는 다른 가상 오디오 장치가 붙고 빠질 때마다 바뀐다 → 띄울 때마다 다시 찾는다
+    idx=$(ffmpeg -hide_banner -f lavfi -i anullsrc -t 0.1 -f audiotoolbox -list_devices true - 2>&1 \
+          | sed -nE "s/.*\] \[([0-9]+)\] +$VDEV,.*/\1/p")
+    [ -z "$idx" ] && { echo "$VDEV 장치 없음" >>"$LOG"; exit 1; }
+    rm -f "$FIFO" "$PROG"; mkfifo "$FIFO"
+    ffmpeg -hide_banner -loglevel warning -progress "$PROG" -fflags nobuffer -flags low_delay -f matroska -i "$FIFO" \
+           -ac 2 -ar 48000 -f audiotoolbox -audio_device_index "$idx" - >>"$LOG" 2>&1 &
+    FF=$!
+    scrcpy -s "$PHONE" --no-video --no-control --no-window --audio-source=mic --audio-codec=opus \
+           --audio-bit-rate=64K --no-playback --record="$FIFO" --record-format=mka >>"$LOG" 2>&1 &
+    SC=$!
+    last=0; still=0; n=0; mute=0
+    # bash 3.2 에는 wait -n 이 없다 → 폴링. 시작에 ~4초 걸리므로 정체 판정은 8초
+    while kill -0 $FF 2>/dev/null && kill -0 $SC 2>/dev/null && [ $still -lt 8 ] && [ $mute -eq 0 ]; do
+      sleep 1; t=$(flowing_us); n=$((n + 1))
+      if [ "${t:-0}" -gt "$last" ]; then last=${t:-0}; still=0; fails=0; else still=$((still + 1)); fi
+      # 진행 시간은 흐르는데 BlackHole 엔 무음만 가는 경우가 있다 → 30초마다 입력을 직접 잰다
+      if [ $chk -eq 1 ] && [ $((n % 30)) -eq 0 ]; then
+        if is_mute; then mute=1; else mutes=0; fi
+      fi
+    done
+    stop_pipe
+    if [ $mute -eq 1 ]; then
+      mutes=$((mutes + 1))
+      echo "$(date +%T) 무음 감지(-91 dB) → 재연결 (연속 $mutes회)" >>"$LOG"
+      # 감시는 끄지 않는다. 폰 쪽 원인(통화 앱 등의 마이크 점유)이 길면 간격만 늘린다
+      if [ $mutes -ge 3 ]; then sleep 60; else sleep 2; fi
+      continue
+    fi
+    fails=$((fails + 1))
+    echo "$(date +%T) 소리 끊김(정체 ${still}s) → 재연결 $fails/5" >>"$LOG"
+    [ $fails -ge 5 ] && exit 1
+    sleep 5
+  done
 }
+# 멈춘 scrcpy·ffmpeg 는 TERM 을 무시할 수 있다 → 1초 뒤 KILL. 지난 실행의 고아도 같이 치운다
+stop_pipe() {
+  kill $FF $SC 2>/dev/null; sleep 1; kill -9 $FF $SC 2>/dev/null
+  pkill -9 -f "foldmic/mic\.fifo" 2>/dev/null
+  FF=; SC=
+}
+
+# 터미널·ssh 에서 친 on/off 는 foldmicd 에 넘긴다 → 브리지가 늘 마이크 권한 있는 pm2 맥락에서 떠서 무음 감시가 산다.
+# foldmicd 가 안 떠 있으면 직접 실행한다(무음 감시 없이). 토큰은 명령줄에 싣지 않고 curl 설정을 표준입력으로 준다.
+# foldmicd 는 on(최대 40초)과 status(최대 10초)를 이어 하므로 curl 은 그보다 길게 기다린다.
+# 연결 자체가 안 될 때(curl 7)만 직접 실행한다. 시간 초과 등으로 직접 실행하면 foldmicd 와 브리지를 겹쳐 띄울 수 있다.
+# _FOLDMIC_CLEANUP=1 은 on 이 실패했을 때 스스로 부르는 정리용 off 다. 넘기지도, want 를 바꾸지도 않는다.
+case "${1:-}" in on|off)
+  if [ "${FOLDMIC_VIA_AGENT:-}" != 1 ] && [ "${_FOLDMIC_CLEANUP:-}" != 1 ]; then
+    r=$(printf 'header = "Authorization: Bearer %s"\n' "${FOLDMICD_TOKEN:-}" \
+        | curl -s -m 60 -K - -X POST "http://127.0.0.1:${FOLDMICD_PORT:-7798}/$1" 2>/dev/null); crc=$?
+    if [ $crc -ne 0 ] || [ -z "$r" ]; then
+      [ $crc -eq 7 ] || { echo "✗ foldmicd(127.0.0.1:${FOLDMICD_PORT:-7798})가 제대로 응답하지 않았습니다(curl $crc). 상태는 foldmic status 로 확인하세요"; exit 1; }
+    else
+      /usr/bin/python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except ValueError:
+    print("✗ foldmicd 포트에서 JSON 이 아닌 응답이 왔습니다 — FOLDMICD_PORT 를 확인하세요")
+    sys.exit(1)
+if d.get("error") == "unauthorized":
+    print("✗ foldmicd 가 요청을 거절했습니다(401) — FOLDMICD_TOKEN 을 에이전트와 같은 값으로 설정 파일이나 환경변수에 넣으세요")
+    sys.exit(1)
+print(d.get("message") or d.get("error", ""))
+sys.exit(0 if d.get("ok") else 1)' "$r"
+      exit $?
+    fi
+  fi;;
+esac
 
 case "${1:-status}" in
   on)
@@ -61,7 +141,7 @@ case "${1:-status}" in
       nohup "$0" _bridge >/dev/null 2>&1 &
       echo $! >"$PIDF"
       for _ in $(seq 1 30); do [ "$(flowing_us)" -gt 0 ] 2>/dev/null && break; bridge_alive || break; sleep 0.5; done
-      [ "$(flowing_us)" -gt 0 ] 2>/dev/null || { echo "✗ 브리지 시작 실패(소리가 흐르지 않음):"; tail -5 "$LOG"; "$0" off >/dev/null; exit 1; }
+      [ "$(flowing_us)" -gt 0 ] 2>/dev/null || { echo "✗ 브리지 시작 실패(소리가 흐르지 않음):"; tail -5 "$LOG"; _FOLDMIC_CLEANUP=1 "$0" off >/dev/null; exit 1; }
     fi
     c=$(cur_input); [ "$c" != "$VDEV" ] && echo "$c" >"$PREV"
     SwitchAudioSource -t input -s "$VDEV" >/dev/null
@@ -70,7 +150,11 @@ case "${1:-status}" in
     # pid 를 한 번만 읽는다 — 브리지의 EXIT trap 이 그사이 pid 파일을 지울 수 있다
     p=$(cat "$PIDF" 2>/dev/null)
     [ -n "$p" ] && kill "$p" 2>/dev/null && for _ in $(seq 1 20); do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
+    pkill -9 -f "foldmic/mic\.fifo" 2>/dev/null  # 브리지가 먼저 죽어 남은 고아
     restore_input; rm -f "$PIDF"
+    # 사람이 터미널에서 직접 끈 것도 «끄라는 요청»으로 남긴다. 안 남기면 foldmicd 의 watchdog 이 예전 want=on 을 보고
+    # 방금 끈 마이크를 다시 켠다. foldmicd 를 거친 off 는 foldmicd 가 이미 남겼다
+    if [ "${FOLDMIC_VIA_AGENT:-}" != 1 ] && [ "${_FOLDMIC_CLEANUP:-}" != 1 ]; then printf off >"$WANT"; fi
     echo "✓ 원래 마이크로 복귀 (기본 입력: $(cur_input))";;
   status)
     b=off; bridge_alive && b=on
