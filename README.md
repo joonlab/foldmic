@@ -140,7 +140,7 @@ tailscale serve --bg --https=8798 http://127.0.0.1:7798   # 앱 번들 CLI: /App
 FOLDMICD_WATCH_SEC=60 pm2 restart foldmicd --update-env && pm2 save   # 처음이면 pm2 start ~/foldmic/agent/ecosystem.config.js
 ```
 
-끄려면 `FOLDMICD_WATCH_SEC=0` 으로 같은 명령을 다시 칩니다. 켜고 끈 기록은 `~/.local/state/foldmic/audit.log` 에 `auto-on` 으로 남습니다.
+끄려면 `FOLDMICD_WATCH_SEC=0` 으로 같은 명령을 다시 칩니다. watchdog 이 다시 켠 기록은 `~/.local/state/foldmic/audit.log` 에 `auto-on` 으로 남습니다.
 
 기본이 꺼져 있는 이유는 다음과 같습니다.
 
