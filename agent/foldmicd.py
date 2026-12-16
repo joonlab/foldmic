@@ -6,7 +6,7 @@
   POST /on      → foldmic on  (폴드8 마이크로 전환)
   POST /off     → foldmic off (원래 마이크로 복귀)
 
-마지막 요청은 상태 폴더의 want 파일에 남긴다. FOLDMICD_WATCH_SEC 를 주면 마지막 요청이 on 인데 브리지가
+마지막 요청은 상태 폴더의 want 파일에 남긴다(on 은 켜기에 성공했을 때만). FOLDMICD_WATCH_SEC 를 주면 마지막 요청이 on 인데 브리지가
 죽어 있을 때 다시 켠다(아래 watchdog). 기본은 꺼져 있다 — 사람이 모르는 사이에 마이크가 다시 열리지 않게.
 
 위협 모델: 기본은 «내 Tailscale 망 안의 기기는 믿는다» 이다. tailnet 을 다른 사람과 같이 쓰거나
@@ -149,9 +149,15 @@ class H(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "not found"})
         act = self.path[1:]
         with LOCK:
-            set_want(act)
+            # off 는 실행 전에 남긴다: 끄다가 실패해도 watchdog 이 다시 켜지 않게.
+            # on 은 성공했을 때만 남긴다: 실패한 on 이 want=on 으로 남으면 watchdog 이 나중에 사람 모르게 켠다.
+            # 실패하면 want 는 요청 전 값 그대로다
+            if act == "off":
+                set_want("off")
             t0 = time.time()
             rc, msg = run(act)
+            if act == "on" and rc == 0:
+                set_want("on")
             st = status()
         audit(act, rc, time.time() - t0, msg)
         self.reply(200 if rc == 0 else 500, {"ok": rc == 0, "message": msg, **st})

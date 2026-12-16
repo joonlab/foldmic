@@ -108,12 +108,46 @@ class AgentTest(unittest.TestCase):
         self.assertIn("\ton\trc=0", log)
         self.assertIn("\toff\trc=0", log)
 
-    def test_failed_on_returns_500(self):
+    def test_failed_on_returns_500_and_does_not_record_on(self):
         os.environ["FAKE_MODE"] = "fail"
         code, d = self.call(self.serve() + "/on", "POST")
         self.assertEqual(code, 500)
         self.assertFalse(d["ok"])
+        self.assertIsNone(d["want"])
+        self.assertIsNone(self.m.watchdog_once(), "실패한 on 뒤에 watchdog 이 켜면 안 된다")
+        self.assertIn("\ton\trc=1", read(os.path.join(self.st, "audit.log")))
+
+    def test_failed_on_keeps_previous_off(self):
+        base = self.serve()
+        self.assertEqual(self.call(base + "/off", "POST")[0], 200)
+        os.environ["FAKE_MODE"] = "fail"
+        code, d = self.call(base + "/on", "POST")
+        self.assertEqual(code, 500)
+        self.assertEqual(d["want"], "off")
+        self.assertEqual(self.m.get_want(), "off")
+
+    def test_failed_on_keeps_previous_on(self):
+        # 앞서 켜 둔 상태(want=on)에서 다시 누른 on 이 실패해도 요청 전 값 그대로 둔다
+        self.m.set_want("on")
+        os.environ["FAKE_MODE"] = "fail"
+        code, d = self.call(self.serve() + "/on", "POST")
+        self.assertEqual(code, 500)
         self.assertEqual(d["want"], "on")
+
+    def test_timed_out_on_does_not_record_on(self):
+        os.environ["FAKE_MODE"] = "slow_on"
+        orig = self.m.run
+        self.m.run = lambda *a, timeout=40: orig(*a, timeout=1)
+        code, d = self.call(self.serve() + "/on", "POST")
+        self.assertEqual(code, 500)
+        self.assertIsNone(d["want"])
+
+    def test_off_records_want_even_when_it_fails(self):
+        self.m.set_want("on")
+        os.environ["FAKE_MODE"] = "fail_off"
+        code, d = self.call(self.serve() + "/off", "POST")
+        self.assertEqual(code, 500)
+        self.assertEqual(d["want"], "off")
 
     def test_unknown_path_404(self):
         base = self.serve()
