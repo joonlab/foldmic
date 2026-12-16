@@ -3,7 +3,7 @@
 실행: python3 -m unittest discover -s tests -v   (저장소 루트에서)
 진짜 마이크·adb·기본 입력 장치는 건드리지 않는다. 서버는 127.0.0.1 임의 포트에 뜬다.
 """
-import importlib.util, json, os, shutil, signal, tempfile, threading, unittest, urllib.error, urllib.request
+import contextlib, importlib.util, io, json, os, shutil, signal, tempfile, threading, unittest, urllib.error, urllib.request
 from http.server import ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -15,10 +15,14 @@ def read(path):
         return f.read()
 
 
-def load_agent(home, token=""):
+def load_agent(home, token="", watch=None):
     os.environ["HOME"] = home
     os.environ["FOLDMIC_BIN"] = os.path.join(HERE, "fake_foldmic.sh")
     os.environ["FOLDMICD_TOKEN"] = token
+    if watch is None:
+        os.environ.pop("FOLDMICD_WATCH_SEC", None)
+    else:
+        os.environ["FOLDMICD_WATCH_SEC"] = watch
     spec = importlib.util.spec_from_file_location("foldmicd_under_test", os.path.join(ROOT, "agent", "foldmicd.py"))
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
@@ -133,6 +137,26 @@ class AgentTest(unittest.TestCase):
         self.assertTrue(self.m.bridge_alive())
         self.assertIsNone(self.m.watchdog_once())  # 이미 살아 있음
         self.assertIn("\tauto-on\trc=0", read(os.path.join(self.st, "audit.log")))
+
+    def test_watchdog_off_by_default(self):
+        self.assertEqual(self.m.WATCH_SEC, 0)
+
+    def test_watchdog_on_when_interval_given(self):
+        m = load_agent(self.home, watch="60")
+        self.assertEqual(m.WATCH_SEC, 60)
+
+    def test_watch_interval_parsing(self):
+        w = self.m.watch_interval
+        self.assertEqual(w(None), 0)
+        self.assertEqual(w(""), 0)
+        self.assertEqual(w(" "), 0)
+        self.assertEqual(w("0"), 0)
+        self.assertEqual(w("-5"), 0)
+        self.assertEqual(w("30"), 30)
+        self.assertEqual(w(" 45 "), 45)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(w("abc"), 0)
+        self.assertIn("watchdog 을 끕니다", err.getvalue())
 
     def test_watchdog_reports_failure(self):
         os.environ["FAKE_MODE"] = "fail"

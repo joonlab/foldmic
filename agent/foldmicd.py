@@ -6,7 +6,8 @@
   POST /on      → foldmic on  (폴드8 마이크로 전환)
   POST /off     → foldmic off (원래 마이크로 복귀)
 
-마지막 요청이 on 인데 브리지가 죽어 있으면 다시 켠다(아래 watchdog). 마지막 요청은 상태 폴더의 want 파일에 남긴다.
+마지막 요청은 상태 폴더의 want 파일에 남긴다. FOLDMICD_WATCH_SEC 를 주면 마지막 요청이 on 인데 브리지가
+죽어 있을 때 다시 켠다(아래 watchdog). 기본은 꺼져 있다 — 사람이 모르는 사이에 마이크가 다시 열리지 않게.
 
 위협 모델: 기본은 «내 Tailscale 망 안의 기기는 믿는다» 이다. tailnet 을 다른 사람과 같이 쓰거나
 노드를 공유한다면 FOLDMICD_TOKEN 을 설정하라 — 그러면 모든 요청에 `Authorization: Bearer <토큰>` 이 필요하다.
@@ -14,16 +15,28 @@
   FOLDMICD_PORT   바인딩 포트(기본 7798)
   FOLDMICD_TOKEN  비우면 인증 없음
   FOLDMIC_BIN     foldmic CLI 경로(기본: 이 파일 기준 ../bin/foldmic)
-  FOLDMICD_WATCH_SEC  watchdog 기본 간격 초(기본 60, 실패가 이어지면 10배까지 늘린다)
+  FOLDMICD_WATCH_SEC  watchdog 간격 초. 비우거나 0 이면 watchdog 을 끈다(기본). 예: 60
+                      (실패가 이어지면 간격을 10배까지 늘린다)
 """
-import hmac, json, os, socket, subprocess, threading, time
+import hmac, json, os, socket, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FOLDMIC = os.environ.get("FOLDMIC_BIN") or os.path.normpath(os.path.join(HERE, "..", "bin", "foldmic"))
 PORT = int(os.environ.get("FOLDMICD_PORT", "7798"))
 TOKEN = os.environ.get("FOLDMICD_TOKEN", "")
-WATCH_SEC = int(os.environ.get("FOLDMICD_WATCH_SEC", "60"))
+
+
+def watch_interval(v):
+    """FOLDMICD_WATCH_SEC 값을 초로 바꾼다. 없음·빈 값·0·음수·숫자 아님은 0(watchdog 끔)."""
+    try:
+        return max(0, int((v or "").strip() or "0"))
+    except ValueError:
+        print(f"foldmicd: FOLDMICD_WATCH_SEC={v!r} 은 숫자가 아니어서 watchdog 을 끕니다", file=sys.stderr)
+        return 0
+
+
+WATCH_SEC = watch_interval(os.environ.get("FOLDMICD_WATCH_SEC"))
 ST = os.path.expanduser("~/.local/state/foldmic")
 AUDIT = os.path.join(ST, "audit.log")
 WANT = os.path.join(ST, "want")       # 사용자가 마지막으로 요청한 상태(on/off)
@@ -151,5 +164,6 @@ if __name__ == "__main__":
     # want 기록이 없는 이전 버전에서 켜 둔 브리지가 살아 있으면 그 상태를 이어받는다
     if not get_want() and bridge_alive():
         set_want("on")
-    threading.Thread(target=watchdog, daemon=True).start()
+    if WATCH_SEC > 0:
+        threading.Thread(target=watchdog, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
