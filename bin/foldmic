@@ -18,6 +18,7 @@ VDEV=${FOLDMIC_VDEV:-"BlackHole 2ch"}
 FALLBACK=${FOLDMIC_FALLBACK:-}    # 비우면 BlackHole 이 아닌 첫 입력 장치
 ST=$HOME/.local/state/foldmic; mkdir -p "$ST"
 PIDF=$ST/bridge.pid; PROG=$ST/progress; PREV=$ST/prev-input; LOG=$ST/bridge.log; FIFO=$ST/mic.fifo
+WANT=$ST/want   # 사용자가 마지막으로 요청한 상태. foldmicd 의 watchdog 은 이 값이 on 일 때만 다시 켠다
 
 cur_input() { SwitchAudioSource -c -t input; }
 fallback_input() {
@@ -103,8 +104,9 @@ stop_pipe() {
 # foldmicd 가 안 떠 있으면 직접 실행한다(무음 감시 없이). 토큰은 명령줄에 싣지 않고 curl 설정을 표준입력으로 준다.
 # foldmicd 는 on(최대 40초)과 status(최대 10초)를 이어 하므로 curl 은 그보다 길게 기다린다.
 # 연결 자체가 안 될 때(curl 7)만 직접 실행한다. 시간 초과 등으로 직접 실행하면 foldmicd 와 브리지를 겹쳐 띄울 수 있다.
+# _FOLDMIC_CLEANUP=1 은 on 이 실패했을 때 스스로 부르는 정리용 off 다. 넘기지도, want 를 바꾸지도 않는다.
 case "${1:-}" in on|off)
-  if [ "${FOLDMIC_VIA_AGENT:-}" != 1 ]; then
+  if [ "${FOLDMIC_VIA_AGENT:-}" != 1 ] && [ "${_FOLDMIC_CLEANUP:-}" != 1 ]; then
     r=$(printf 'header = "Authorization: Bearer %s"\n' "${FOLDMICD_TOKEN:-}" \
         | curl -s -m 60 -K - -X POST "http://127.0.0.1:${FOLDMICD_PORT:-7798}/$1" 2>/dev/null); crc=$?
     if [ $crc -ne 0 ] || [ -z "$r" ]; then
@@ -139,7 +141,7 @@ case "${1:-status}" in
       nohup "$0" _bridge >/dev/null 2>&1 &
       echo $! >"$PIDF"
       for _ in $(seq 1 30); do [ "$(flowing_us)" -gt 0 ] 2>/dev/null && break; bridge_alive || break; sleep 0.5; done
-      [ "$(flowing_us)" -gt 0 ] 2>/dev/null || { echo "✗ 브리지 시작 실패(소리가 흐르지 않음):"; tail -5 "$LOG"; "$0" off >/dev/null; exit 1; }
+      [ "$(flowing_us)" -gt 0 ] 2>/dev/null || { echo "✗ 브리지 시작 실패(소리가 흐르지 않음):"; tail -5 "$LOG"; _FOLDMIC_CLEANUP=1 "$0" off >/dev/null; exit 1; }
     fi
     c=$(cur_input); [ "$c" != "$VDEV" ] && echo "$c" >"$PREV"
     SwitchAudioSource -t input -s "$VDEV" >/dev/null
@@ -150,6 +152,9 @@ case "${1:-status}" in
     [ -n "$p" ] && kill "$p" 2>/dev/null && for _ in $(seq 1 20); do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
     pkill -9 -f "foldmic/mic\.fifo" 2>/dev/null  # 브리지가 먼저 죽어 남은 고아
     restore_input; rm -f "$PIDF"
+    # 사람이 터미널에서 직접 끈 것도 «끄라는 요청»으로 남긴다. 안 남기면 foldmicd 의 watchdog 이 예전 want=on 을 보고
+    # 방금 끈 마이크를 다시 켠다. foldmicd 를 거친 off 는 foldmicd 가 이미 남겼다
+    if [ "${FOLDMIC_VIA_AGENT:-}" != 1 ] && [ "${_FOLDMIC_CLEANUP:-}" != 1 ]; then printf off >"$WANT"; fi
     echo "✓ 원래 마이크로 복귀 (기본 입력: $(cur_input))";;
   status)
     b=off; bridge_alive && b=on
